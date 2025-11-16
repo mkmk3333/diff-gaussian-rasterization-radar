@@ -23,10 +23,8 @@ namespace CudaRasterizer
 
 		static void markVisible(
 			int P,
-			float* means3D,
-			float* viewmatrix,
+			float* means2D,
 			int H, int W,
-			float viewdepth,
 			bool* present,
 			float* proj_points);
 
@@ -36,14 +34,12 @@ namespace CudaRasterizer
 			std::function<char* (size_t)> imageBuffer,
 			const int P,
 			const int channel, const int width, const int height,
-			const float viewdepth,
-			const float* means3D,
+			const float* means2D,
 			const float* intensity,
 			const float* scales,
 			const float scale_modifier,
 			const float* rotations,
-			const float* cov3D_precomp,
-			const float* viewmatrix,
+			const float* cov2D_precomp,
 			const bool prefiltered,
 			float* out_color,
 			int* radii = nullptr,
@@ -56,8 +52,7 @@ namespace CudaRasterizer
 			const float* scales,
 			const float scale_modifier,
 			const float* rotations,
-			const float* cov3D_precomp,
-			const float* viewmatrix,
+			const float* cov2D_precomp,
 			const int* radii,
 			char* geom_buffer,
 			char* binning_buffer,
@@ -66,8 +61,7 @@ namespace CudaRasterizer
 			float* dL_dmean2D,
 			float* dL_dconic,
 			float* dL_dcolor,
-			float* dL_dmean3D,
-			float* dL_dcov3D,
+			float* dL_dcov2D,
 			float* dL_dscale,
 			float* dL_drot,
 			bool debug);

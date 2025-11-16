@@ -21,19 +21,17 @@
 namespace FORWARD
 {
 	// Perform initial steps for each Gaussian prior to rasterization.
+	// Modified for 2D Gaussians - simpler interface without 3D projection
 	void preprocess(int P,
-		const float* orig_points,
-		const glm::vec3* scales,
+		const float* means2D,
+		const glm::vec2* scales,
 		const float scale_modifier,
-		const glm::vec4* rotations,
-		const float* cov3D_precomp,
-		const float* viewmatrix,
+		const float* rotations,
+		const float* cov2D_precomp,
 		const int W, int H,
-		const float viewdepth,
 		int* radii,
 		float2* points_xy_image,
 		float* depths,
-		float* cov3Ds,
 		float3* conic_opacity,
 		const dim3 grid,
 		uint32_t* tiles_touched,

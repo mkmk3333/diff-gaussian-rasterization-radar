@@ -118,29 +118,16 @@ __forceinline__ __device__ float sigmoid(float x)
 	return 1.0f / (1.0f + expf(-x));
 }
 
-__forceinline__ __device__ bool in_profile(int idx,
-	const float* orig_points,
-	const float* viewmatrix,
-	const float H, const float W,
-	const float viewdepth,
-	bool prefiltered,
-	float3& p_view)
+// Note: 3D transformation functions below are kept for compatibility
+// but are not used in the 2D Gaussian rasterizer
+
+// For 2D Gaussians, we don't need complex view frustum culling
+// Simple bounds checking is done directly in preprocessing
+__forceinline__ __device__ bool in_bounds_2d(float2 p, float W, float H)
 {
-	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
-
-	// Bring points to screen space
-	p_view = transformPoint4x3(p_orig, viewmatrix);
-
-	if ((p_view.z < (viewdepth-1.5)) || (p_view.z > (viewdepth+1.5))) // || (p_view.x < -W * 0.6) || (p_view.x > W * 0.6) || (p_view.y < -H * 0.6) || (p_view.y > H * 0.6))
-	{
-		if (prefiltered)
-		{
-			printf("Point is filtered although prefiltered is set. This shouldn't happen!");
-			__trap();
-		}
-		return false;
-	}
-	return true;
+	// Simple 2D bounds check with some margin
+	return (p.x >= -W * 0.1f && p.x <= W * 1.1f &&
+	        p.y >= -H * 0.1f && p.y <= H * 1.1f);
 }
 
 #define CHECK_CUDA(A, debug) \

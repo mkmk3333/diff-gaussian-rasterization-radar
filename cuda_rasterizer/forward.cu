@@ -18,87 +18,64 @@
 namespace cg = cooperative_groups;
 
 
-// Forward version of 2D covariance matrix computation
-// __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix)
-__device__ float3 computeCov2D(const float* cov3D, const float* viewmatrix)
+// Forward method for converting 2D scale and rotation to a
+// 2D covariance matrix. Much simpler than 3D version.
+// For 2D Gaussian: Σ = R * S * S^T * R^T
+// where R is 2D rotation matrix and S is 2D scale matrix
+__device__ float3 computeCov2D(const glm::vec2 scale, float mod, float rotation, const float* cov2D_precomp)
 {
-	// The following models the steps outlined by equations 29
-	// and 31 in "EWA Splatting" (Zwicker et al., 2002). 
-	// Additionally considers aspect / scaling of viewport.
-	// Transposes used to account for row-/column-major conventions.
+	// If precomputed, use it directly
+	if (cov2D_precomp != nullptr)
+	{
+		return { cov2D_precomp[0], cov2D_precomp[1], cov2D_precomp[2] };
+	}
 
-	glm::mat3 W = glm::mat3(
-		viewmatrix[0], viewmatrix[4], viewmatrix[8],
-		viewmatrix[1], viewmatrix[5], viewmatrix[9],
-		viewmatrix[2], viewmatrix[6], viewmatrix[10]);
+	// Apply scale modifier
+	float sx = mod * scale.x;
+	float sy = mod * scale.y;
 
-	glm::mat3 Vrk = glm::mat3(
-		cov3D[0], cov3D[1], cov3D[2],
-		cov3D[1], cov3D[3], cov3D[4],
-		cov3D[2], cov3D[4], cov3D[5]);
+	// Compute rotation matrix elements
+	// R = [cos(θ) -sin(θ)]
+	//     [sin(θ)  cos(θ)]
+	float cos_r = cos(rotation);
+	float sin_r = sin(rotation);
 
-	glm::mat3 cov = glm::transpose(W) * glm::transpose(Vrk) * W;
+	// Compute S * S^T (scale matrix squared)
+	// S = [sx  0]
+	//     [0  sy]
+	// S * S^T = [sx^2    0  ]
+	//           [0     sy^2]
+	float sx2 = sx * sx;
+	float sy2 = sy * sy;
+
+	// Compute Σ = R * (S * S^T) * R^T
+	// Expanding this for 2x2 case:
+	float cov_xx = cos_r * cos_r * sx2 + sin_r * sin_r * sy2;
+	float cov_xy = cos_r * sin_r * sx2 - cos_r * sin_r * sy2;
+	float cov_yy = sin_r * sin_r * sx2 + cos_r * cos_r * sy2;
 
 	// Apply low-pass filter: every Gaussian should be at least
-	// one pixel wide/high. Discard 3rd row and column.
-	cov[0][0] += 0.3f;
-	cov[1][1] += 0.3f;
-	return { float(cov[0][0]), float(cov[0][1]), float(cov[1][1]) };
-}
+	// one pixel wide/high.
+	cov_xx += 0.3f;
+	cov_yy += 0.3f;
 
-// Forward method for converting scale and rotation properties of each
-// Gaussian to a 3D covariance matrix in world space. Also takes care
-// of quaternion normalization.
-__device__ void computeCov3D(const glm::vec3 scale, float mod, const glm::vec4 rot, float* cov3D)
-{
-	// Create scaling matrix
-	glm::mat3 S = glm::mat3(1.0f);
-	S[0][0] = mod * scale.x;
-	S[1][1] = mod * scale.y;
-	S[2][2] = mod * scale.z;
-
-	// Normalize quaternion to get valid rotation
-	glm::vec4 q = rot;// / glm::length(rot);
-	float r = q.x;
-	float x = q.y;
-	float y = q.z;
-	float z = q.w;
-
-	// Compute rotation matrix from quaternion
-	glm::mat3 R = glm::mat3(
-		1.f - 2.f * (y * y + z * z), 2.f * (x * y - r * z), 2.f * (x * z + r * y),
-		2.f * (x * y + r * z), 1.f - 2.f * (x * x + z * z), 2.f * (y * z - r * x),
-		2.f * (x * z - r * y), 2.f * (y * z + r * x), 1.f - 2.f * (x * x + y * y)
-	);
-
-	glm::mat3 M = S * R;
-
-	// Compute 3D world covariance matrix Sigma
-	glm::mat3 Sigma = glm::transpose(M) * M;
-
-	// Covariance is symmetric, only store upper right
-	cov3D[0] = Sigma[0][0];
-	cov3D[1] = Sigma[0][1];
-	cov3D[2] = Sigma[0][2];
-	cov3D[3] = Sigma[1][1];
-	cov3D[4] = Sigma[1][2];
-	cov3D[5] = Sigma[2][2];
+	// Return as float3: (cov_xx, cov_xy, cov_yy)
+	// This is the upper triangular part of the symmetric 2x2 matrix
+	return { cov_xx, cov_xy, cov_yy };
 }
 
 // Perform initial steps for each Gaussian prior to rasterization.
+// Now for 2D Gaussians - much simpler without 3D projection
 __global__ void preprocessCUDA(int P,
-	const float* orig_points,
-	const glm::vec3* scales,
+	const float* means2D,
+	const glm::vec2* scales,
 	const float scale_modifier,
-	const glm::vec4* rotations,
-	const float* cov3D_precomp,
-	const float* viewmatrix,
+	const float* rotations,
+	const float* cov2D_precomp,
 	const int W, int H,
-	const float viewdepth,
 	int* radii,
 	float2* points_xy_image,
 	float* depths,
-	float* cov3Ds,
 	float3* conic_opacity,
 	const dim3 grid,
 	uint32_t* tiles_touched,
@@ -113,30 +90,24 @@ __global__ void preprocessCUDA(int P,
 	radii[idx] = 0;
 	tiles_touched[idx] = 0;
 
-	// Perform near culling, quit if outside.
-	float3 p_view;
-	if (!in_profile(idx, orig_points, viewmatrix, (float)H, (float)W, viewdepth, prefiltered, p_view))
+	// Get 2D position directly (no 3D projection needed)
+	float2 p_2d = { means2D[2 * idx], means2D[2 * idx + 1] };
+
+	// Simple bounds check - cull if outside image with some margin
+	if (p_2d.x < -W * 0.1f || p_2d.x > W * 1.1f ||
+	    p_2d.y < -H * 0.1f || p_2d.y > H * 1.1f)
+	{
+		if (prefiltered)
+		{
+			printf("Point is filtered although prefiltered is set. This shouldn't happen!");
+			__trap();
+		}
 		return;
-
-	// Transform point by projecting
-	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
-
-	// If 3D covariance matrix is precomputed, use it, otherwise compute
-	// from scaling and rotation parameters. 
-	const float* cov3D;
-	if (cov3D_precomp != nullptr)
-	{
-		cov3D = cov3D_precomp + idx * 6;
-	}
-	else
-	{
-		computeCov3D(scales[idx], scale_modifier, rotations[idx], cov3Ds + idx * 6);
-		cov3D = cov3Ds + idx * 6;
 	}
 
-	// Compute 2D screen-space covariance matrix
-	// float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
-	float3 cov = computeCov2D(cov3D, viewmatrix);
+	// Compute 2D covariance matrix directly from scale and rotation
+	const float* cov2D_precomp_ptr = (cov2D_precomp != nullptr) ? (cov2D_precomp + idx * 3) : nullptr;
+	float3 cov = computeCov2D(scales[idx], scale_modifier, rotations[idx], cov2D_precomp_ptr);
 
 	// Invert covariance (EWA algorithm)
 	float det = (cov.x * cov.z - cov.y * cov.y);
@@ -148,19 +119,22 @@ __global__ void preprocessCUDA(int P,
 	// Compute extent in screen space (by finding eigenvalues of
 	// 2D covariance matrix). Use extent to compute a bounding rectangle
 	// of screen-space tiles that this Gaussian overlaps with. Quit if
-	// rectangle covers 0 tiles. 
+	// rectangle covers 0 tiles.
 	float mid = 0.5f * (cov.x + cov.z);
 	float lambda1 = mid + sqrt(max(0.1f, mid * mid - det));
 	float lambda2 = mid - sqrt(max(0.1f, mid * mid - det));
 	float my_radius = ceil(3.f * sqrt(max(lambda1, lambda2)));
-	float2 point_image = { ndc2Pix(p_view.x, W), ndc2Pix(p_view.y, H) };
+
+	// For 2D Gaussians, depth can be index-based or user-provided
+	// Using index as depth for now (painter's algorithm)
+	float2 point_image = p_2d;
 	uint2 rect_min, rect_max;
 	getRect(point_image, my_radius, rect_min, rect_max, grid);
 	if ((rect_max.x - rect_min.x) * (rect_max.y - rect_min.y) == 0)
 		return;
 
 	// Store some useful helper data for the next steps.
-	depths[idx] = abs(p_view.z - viewdepth);
+	depths[idx] = (float)idx; // Use index as depth for 2D
 	radii[idx] = my_radius;
 	points_xy_image[idx] = point_image;
 	// Inverse 2D covariance and opacity neatly pack into one float4
@@ -311,18 +285,15 @@ void FORWARD::render(
 }
 
 void FORWARD::preprocess(int P,
-	const float* means3D,
-	const glm::vec3* scales,
+	const float* means2D,
+	const glm::vec2* scales,
 	const float scale_modifier,
-	const glm::vec4* rotations,
-	const float* cov3D_precomp,
-	const float* viewmatrix,
+	const float* rotations,
+	const float* cov2D_precomp,
 	const int W, int H,
-	const float viewdepth,
 	int* radii,
-	float2* means2D,
+	float2* points_xy_image,
 	float* depths,
-	float* cov3Ds,
 	float3* conic_opacity,
 	const dim3 grid,
 	uint32_t* tiles_touched,
@@ -330,18 +301,15 @@ void FORWARD::preprocess(int P,
 {
 	preprocessCUDA << <(P + 255) / 256, 256 >> > (
 		P,
-		means3D,
+		means2D,
 		scales,
 		scale_modifier,
 		rotations,
-		cov3D_precomp,
-		viewmatrix, 
+		cov2D_precomp,
 		W, H,
-		viewdepth,
 		radii,
-		means2D,
+		points_xy_image,
 		depths,
-		cov3Ds,
 		conic_opacity,
 		grid,
 		tiles_touched,

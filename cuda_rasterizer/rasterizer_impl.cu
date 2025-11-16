@@ -49,13 +49,10 @@ uint32_t getHigherMsb(uint32_t n)
 	return msb;
 }
 
-// Wrapper method to call auxiliary coarse frustum containment test.
-// Mark all Gaussians that pass it.
-__global__ void checkProfile(int P,
-	const float* orig_points,
-	const float* viewmatrix,
+// Simplified 2D bounds checking for 2D Gaussians
+__global__ void check2DBounds(int P,
+	const float* means2D,
 	const int H, const int W,
-	const float viewdepth,
 	bool* present,
 	float* proj_points)
 {
@@ -63,11 +60,10 @@ __global__ void checkProfile(int P,
 	if (idx >= P)
 		return;
 
-	float3 p_view;
-	present[idx] = in_profile(idx, orig_points, viewmatrix, (float)H, (float)W, viewdepth, false, p_view);
-	proj_points[3*idx] = p_view.x;
-	proj_points[3*idx+1] = p_view.y;
-	proj_points[3*idx+2] = p_view.z;
+	float2 p = { means2D[2 * idx], means2D[2 * idx + 1] };
+	present[idx] = in_bounds_2d(p, (float)W, (float)H);
+	proj_points[2*idx] = p.x;
+	proj_points[2*idx+1] = p.y;
 }
 
 // Generates one key/value pair for all Gaussian / tile overlaps. 
@@ -142,22 +138,19 @@ __global__ void identifyTileRanges(int L, uint64_t* point_list_keys, uint2* rang
 		ranges[currtile].y = L;
 }
 
-// Mark Gaussians as visible/invisible, based on view frustum testing
+// Mark 2D Gaussians as visible/invisible based on 2D bounds
 void CudaRasterizer::Rasterizer::markVisible(
 	int P,
-	float* means3D,
-	float* viewmatrix,
+	float* means2D,
 	int H, int W,
-	float viewdepth,
 	bool* present,
 	float* proj_points
 	)
 {
-	checkProfile << <(P + 255) / 256, 256 >> > (
+	check2DBounds << <(P + 255) / 256, 256 >> > (
 		P,
-		means3D,
-		viewmatrix, H, W,
-		viewdepth,
+		means2D,
+		H, W,
 		present,
 		proj_points);
 }
@@ -204,21 +197,19 @@ CudaRasterizer::BinningState CudaRasterizer::BinningState::fromChunk(char*& chun
 }
 
 // Forward rendering procedure for differentiable rasterization
-// of Gaussians.
+// of 2D Gaussians (simpler than 3D version)
 int CudaRasterizer::Rasterizer::forward(
 	std::function<char* (size_t)> geometryBuffer,
 	std::function<char* (size_t)> binningBuffer,
 	std::function<char* (size_t)> imageBuffer,
 	const int P,
 	const int channel, const int width, const int height,
-	const float viewdepth,
-	const float* means3D,
+	const float* means2D,
 	const float* intensity,
 	const float* scales,
 	const float scale_modifier,
 	const float* rotations,
-	const float* cov3D_precomp,
-	const float* viewmatrix,
+	const float* cov2D_precomp,
 	const bool prefiltered,
 	float* out_color,
 	int* radii,
@@ -242,21 +233,18 @@ int CudaRasterizer::Rasterizer::forward(
 	char* img_chunkptr = imageBuffer(img_chunk_size);
 	ImageState imgState = ImageState::fromChunk(img_chunkptr, width * height);
 
-	// Run preprocessing per-Gaussian (transformation, bounding, conversion of SHs to RGB)
+	// Run preprocessing per-Gaussian for 2D Gaussians
 	CHECK_CUDA(FORWARD::preprocess(
 		P,
-		means3D,
-		(glm::vec3*)scales,
+		means2D,
+		(glm::vec2*)scales,
 		scale_modifier,
-		(glm::vec4*)rotations,
-		cov3D_precomp,
-		viewmatrix,
+		rotations,
+		cov2D_precomp,
 		width, height,
-		viewdepth,
 		radii,
 		geomState.means2D,
 		geomState.depths,
-		geomState.cov3D,
 		geomState.conic_opacity,
 		tile_grid,
 		geomState.tiles_touched,
@@ -323,7 +311,7 @@ int CudaRasterizer::Rasterizer::forward(
 }
 
 // Produce necessary gradients for optimization, corresponding
-// to forward render pass
+// to forward render pass (2D version)
 void CudaRasterizer::Rasterizer::backward(
 	const int P, int R,
 	const int channel, const int width, const int height,
@@ -331,18 +319,16 @@ void CudaRasterizer::Rasterizer::backward(
 	const float* scales,
 	const float scale_modifier,
 	const float* rotations,
-	const float* cov3D_precomp,
-	const float* viewmatrix,
+	const float* cov2D_precomp,
 	const int* radii,
 	char* geom_buffer,
 	char* binning_buffer,
 	char* img_buffer,
 	const float* dL_dpix,
-	float* dL_dmean2D,
+	float* dL_dmean2D_out,
 	float* dL_dconic,
 	float* dL_dintensity,
-	float* dL_dmean3D,
-	float* dL_dcov3D,
+	float* dL_dcov2D,
 	float* dL_dscale,
 	float* dL_drot,
 	bool debug)
@@ -359,8 +345,13 @@ void CudaRasterizer::Rasterizer::backward(
 	const dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
 	const dim3 block(BLOCK_X, BLOCK_Y, 1);
 
+	// Temporary buffer for 2D mean gradients from rendering
+	float* dL_dmean2D_temp;
+	cudaMalloc(&dL_dmean2D_temp, P * 3 * sizeof(float));
+	cudaMemset(dL_dmean2D_temp, 0, P * 3 * sizeof(float));
+
 	// Compute loss gradients w.r.t. 2D mean position, conic matrix,
-	// opacity and RGB of Gaussians from per-pixel loss gradients.
+	// and intensity of Gaussians from per-pixel loss gradients.
 	CHECK_CUDA(BACKWARD::render(
 		tile_grid,
 		block,
@@ -372,25 +363,23 @@ void CudaRasterizer::Rasterizer::backward(
 		intensity,
 		imgState.n_contrib,
 		dL_dpix,
-		(float3*)dL_dmean2D,
+		(float3*)dL_dmean2D_temp,
 		(float4*)dL_dconic,
 		dL_dintensity), debug)
 
-	// Take care of the rest of preprocessing. Was the precomputed covariance
-	// given to us or a scales/rot pair? If precomputed, pass that. If not,
-	// use the one we computed ourselves.
-	const float* cov3D_ptr = (cov3D_precomp != nullptr) ? cov3D_precomp : geomState.cov3D;
+	// Backpropagate through preprocessing (conic -> cov2D -> scale/rot)
 	CHECK_CUDA(BACKWARD::preprocess(P,
 		radii,
-		(glm::vec3*)scales,
-		(glm::vec4*)rotations,
+		(glm::vec2*)scales,
+		rotations,
 		scale_modifier,
-		cov3D_ptr,
-		viewmatrix,
-		(float3*)dL_dmean2D,
+		cov2D_precomp,
+		(float3*)dL_dmean2D_temp,
 		dL_dconic,
-		(glm::vec3*)dL_dmean3D,
-		dL_dcov3D,
-		(glm::vec3*)dL_dscale,
-		(glm::vec4*)dL_drot), debug)
+		dL_dmean2D_out,
+		dL_dcov2D,
+		(glm::vec2*)dL_dscale,
+		dL_drot), debug)
+
+	cudaFree(dL_dmean2D_temp);
 }

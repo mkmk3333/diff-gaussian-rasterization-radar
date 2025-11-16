@@ -37,17 +37,16 @@ namespace BACKWARD
 	void preprocess(
 		int P,
 		const int* radii,
-		const glm::vec3* scales,
-		const glm::vec4* rotations,
+		const glm::vec2* scales,
+		const float* rotations,
 		const float scale_modifier,
-		const float* cov3Ds,
-		const float* view,
+		const float* cov2D_precomp,
 		const float3* dL_dmean2D,
 		const float* dL_dconics,
-		glm::vec3* dL_dmeans,
-		float* dL_dcov3D,
-		glm::vec3* dL_dscale,
-		glm::vec4* dL_drot);
+		float* dL_dmean2D_out,
+		float* dL_dcov2D,
+		glm::vec2* dL_dscale,
+		float* dL_drot);
 }
 
 #endif

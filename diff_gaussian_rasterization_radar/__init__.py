@@ -19,21 +19,19 @@ def cpu_deep_copy_tuple(input_tuple):
     return tuple(copied_tensors)
 
 def rasterize_gaussians(
-    means3D,
     means2D,
     intensity,
     scales,
     rotations,
-    cov3Ds_precomp,
+    cov2Ds_precomp,
     raster_settings,
 ):
     return _RasterizeGaussians.apply(
-        means3D,
         means2D,
         intensity,
         scales,
         rotations,
-        cov3Ds_precomp,
+        cov2Ds_precomp,
         raster_settings,
     )
 
@@ -41,25 +39,22 @@ class _RasterizeGaussians(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx,
-        means3D,
         means2D,
         intensity,
         scales,
         rotations,
-        cov3Ds_precomp,
+        cov2Ds_precomp,
         raster_settings,
     ):
 
         # Restructure arguments the way that the C++ lib expects them
         args = (
-            means3D,
+            means2D,
             intensity,
             scales,
             rotations,
             raster_settings.scale_modifier,
-            cov3Ds_precomp,
-            raster_settings.viewmatrix,
-            raster_settings.viewdepth,
+            cov2Ds_precomp,
             raster_settings.image_channel,
             raster_settings.image_height,
             raster_settings.image_width,
@@ -82,7 +77,7 @@ class _RasterizeGaussians(torch.autograd.Function):
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
-        ctx.save_for_backward(intensity, means3D, scales, rotations, cov3Ds_precomp, radii, geomBuffer, binningBuffer, imgBuffer)
+        ctx.save_for_backward(intensity, means2D, scales, rotations, cov2Ds_precomp, radii, geomBuffer, binningBuffer, imgBuffer)
         return out_intensity, radii
 
     @staticmethod
@@ -90,19 +85,18 @@ class _RasterizeGaussians(torch.autograd.Function):
         # Restore necessary values from context
         num_rendered = ctx.num_rendered
         raster_settings = ctx.raster_settings
-        intensity, means3D, scales, rotations, cov3Ds_precomp, radii, geomBuffer, binningBuffer, imgBuffer = ctx.saved_tensors
+        intensity, means2D, scales, rotations, cov2Ds_precomp, radii, geomBuffer, binningBuffer, imgBuffer = ctx.saved_tensors
 
         # Restructure args as C++ method expects them
         args = (
-                means3D, 
-                radii, 
-                intensity, 
-                scales, 
-                rotations, 
-                raster_settings.scale_modifier, 
-                cov3Ds_precomp, 
-                raster_settings.viewmatrix, 
-                grad_out_intensity, 
+                means2D,
+                radii,
+                intensity,
+                scales,
+                rotations,
+                raster_settings.scale_modifier,
+                cov2Ds_precomp,
+                grad_out_intensity,
                 geomBuffer,
                 num_rendered,
                 binningBuffer,
@@ -113,21 +107,20 @@ class _RasterizeGaussians(torch.autograd.Function):
         if raster_settings.debug:
             cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
             try:
-                grad_means2D, grad_intensity, grad_means3D, grad_cov3Ds_precomp, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
+                grad_means2D, grad_intensity, _, grad_cov2Ds_precomp, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
             except Exception as ex:
                 torch.save(cpu_args, "snapshot_bw.dump")
                 print("\nAn error occured in backward. Writing snapshot_bw.dump for debugging.\n")
                 raise ex
         else:
-             grad_means2D, grad_intensity, grad_means3D, grad_cov3Ds_precomp, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
+             grad_means2D, grad_intensity, _, grad_cov2Ds_precomp, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
 
         grads = (
-            grad_means3D,
             grad_means2D,
             grad_intensity,
             grad_scales,
             grad_rotations,
-            grad_cov3Ds_precomp,
+            grad_cov2Ds_precomp,
             None,
         )
 
@@ -136,10 +129,8 @@ class _RasterizeGaussians(torch.autograd.Function):
 class GaussianRasterizationSettings(NamedTuple):
     image_channel: int
     image_height: int
-    image_width: int 
+    image_width: int
     scale_modifier : float
-    viewmatrix : torch.Tensor
-    viewdepth : float
     prefiltered : bool
     debug : bool
 
@@ -149,25 +140,23 @@ class GaussianRasterizer(nn.Module):
         self.raster_settings = raster_settings
 
     def markVisible(self, positions):
-        # Mark visible points (based on frustum culling for camera) with a boolean 
+        # Mark visible 2D points (simple bounds checking)
         with torch.no_grad():
             raster_settings = self.raster_settings
             visible, proj_points = _C.mark_visible(
                 positions,
-                raster_settings.viewmatrix,
                 raster_settings.image_height,
-                raster_settings.image_width,
-                raster_settings.viewdepth)
-            
+                raster_settings.image_width)
+
         return visible, proj_points
 
-    def forward(self, means3D, means2D, intensity = None, scales = None, rotations = None, cov3D_precomp = None):
-        
+    def forward(self, means2D, intensity = None, scales = None, rotations = None, cov2D_precomp = None):
+
         raster_settings = self.raster_settings
-        
-        if ((scales is None or rotations is None) and cov3D_precomp is None) or ((scales is not None or rotations is not None) and cov3D_precomp is not None):
-            raise Exception('Please provide exactly one of either scale/rotation pair or precomputed 3D covariance!')
-        
+
+        if ((scales is None or rotations is None) and cov2D_precomp is None) or ((scales is not None or rotations is not None) and cov2D_precomp is not None):
+            raise Exception('Please provide exactly one of either scale/rotation pair or precomputed 2D covariance!')
+
         if intensity  is None:
             intensity = torch.Tensor([])
 
@@ -175,17 +164,16 @@ class GaussianRasterizer(nn.Module):
             scales = torch.Tensor([])
         if rotations is None:
             rotations = torch.Tensor([])
-        if cov3D_precomp is None:
-            cov3D_precomp = torch.Tensor([])
+        if cov2D_precomp is None:
+            cov2D_precomp = torch.Tensor([])
 
         # Invoke C++/CUDA rasterization routine
         return rasterize_gaussians(
-            means3D,
             means2D,
             intensity,
-            scales, 
+            scales,
             rotations,
-            cov3D_precomp,
-            raster_settings, 
+            cov2D_precomp,
+            raster_settings,
         )
 

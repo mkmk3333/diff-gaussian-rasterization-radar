@@ -15,181 +15,152 @@
 #include <cooperative_groups/reduce.h>
 namespace cg = cooperative_groups;
 
-// Backward version of INVERSE 2D covariance matrix computation
-// (due to length launched as separate kernel before other 
-// backward steps contained in preprocess)
-__global__ void computeCov2DCUDA(int P,
+// Convert gradients from conic (inverse covariance) to covariance
+// This is needed because rendering uses conic but we need gradients w.r.t. covariance
+__global__ void computeConicToCov2DCUDA(int P,
 	const int* radii,
-	const float* cov3Ds,
-	const float* view_matrix,
+	const glm::vec2* scales,
+	const float* rotations,
+	const float scale_modifier,
+	const float* cov2D_precomp,
 	const float* dL_dconics,
-	float* dL_dcov)
+	float* dL_dcov2D)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P || !(radii[idx] > 0))
 		return;
 
-	// Reading location of 3D covariance for this Gaussian
-	const float* cov3D = cov3Ds + 6 * idx;
-
-	// Fetch gradients, recompute 2D covariance and relevant 
-	// intermediate forward results needed in the backward.
+	// Fetch gradients w.r.t. conic matrix
 	float3 dL_dconic = { dL_dconics[4 * idx], dL_dconics[4 * idx + 1], dL_dconics[4 * idx + 3] };
 
-	glm::mat3 W = glm::mat3(
-		view_matrix[0], view_matrix[4], view_matrix[8],
-		view_matrix[1], view_matrix[5], view_matrix[9],
-		view_matrix[2], view_matrix[6], view_matrix[10]);
-
-	glm::mat3 Vrk = glm::mat3(
-		cov3D[0], cov3D[1], cov3D[2],
-		cov3D[1], cov3D[3], cov3D[4],
-		cov3D[2], cov3D[4], cov3D[5]);
-
-	glm::mat3 cov2D = glm::transpose(W) * glm::transpose(Vrk) * W;
-
-	// Use helper variables for 2D covariance entries. More compact.
-	float a = cov2D[0][0] += 0.3f;
-	float b = cov2D[0][1];
-	float c = cov2D[1][1] += 0.3f;
-
-	float denom = a * c - b * b;
-	float dL_da = 0, dL_db = 0, dL_dc = 0;
-	float denom2inv = 1.0f / ((denom * denom) + 0.0000001f);
-
-	if (denom2inv != 0)
+	// Recompute 2D covariance from forward pass
+	float3 cov;
+	if (cov2D_precomp != nullptr)
 	{
-		// Gradients of loss w.r.t. entries of 2D covariance matrix,
-		// given gradients of loss w.r.t. conic matrix (inverse covariance matrix).
-		// e.g., dL / da = dL / d_conic_a * d_conic_a / d_a
-		dL_da = denom2inv * (-c * c * dL_dconic.x + 2 * b * c * dL_dconic.y + (denom - a * c) * dL_dconic.z);
-		dL_dc = denom2inv * (-a * a * dL_dconic.z + 2 * a * b * dL_dconic.y + (denom - a * c) * dL_dconic.x);
-		dL_db = denom2inv * 2 * (b * c * dL_dconic.x - (denom + 2 * b * b) * dL_dconic.y + a * b * dL_dconic.z);
-
-		// Gradients of loss L w.r.t. each 3D covariance matrix (Vrk) entry, 
-		// given gradients w.r.t. 2D covariance matrix (diagonal).
-		// cov2D = transpose(W) * transpose(Vrk) * W;
-		dL_dcov[6 * idx + 0] = (W[0][0] * W[0][0] * dL_da + W[0][0] * W[1][0] * dL_db + W[1][0] * W[1][0] * dL_dc);
-		dL_dcov[6 * idx + 3] = (W[0][1] * W[0][1] * dL_da + W[0][1] * W[1][1] * dL_db + W[1][1] * W[1][1] * dL_dc);
-		dL_dcov[6 * idx + 5] = (W[0][2] * W[0][2] * dL_da + W[0][2] * W[1][2] * dL_db + W[1][2] * W[1][2] * dL_dc);
-
-		// Gradients of loss L w.r.t. each 3D covariance matrix (Vrk) entry, 
-		// given gradients w.r.t. 2D covariance matrix (off-diagonal).
-		// Off-diagonal elements appear twice --> double the gradient.
-		// cov2D = transpose(W) * transpose(Vrk) * W;
-		dL_dcov[6 * idx + 1] = 2 * W[0][0] * W[0][1] * dL_da + (W[0][0] * W[1][1] + W[0][1] * W[1][0]) * dL_db + 2 * W[1][0] * W[1][1] * dL_dc;
-		dL_dcov[6 * idx + 2] = 2 * W[0][0] * W[0][2] * dL_da + (W[0][0] * W[1][2] + W[0][2] * W[1][0]) * dL_db + 2 * W[1][0] * W[1][2] * dL_dc;
-		dL_dcov[6 * idx + 4] = 2 * W[0][2] * W[0][1] * dL_da + (W[0][1] * W[1][2] + W[0][2] * W[1][1]) * dL_db + 2 * W[1][1] * W[1][2] * dL_dc;
+		cov = { cov2D_precomp[3 * idx], cov2D_precomp[3 * idx + 1], cov2D_precomp[3 * idx + 2] };
 	}
 	else
 	{
-		for (int i = 0; i < 6; i++)
-			dL_dcov[6 * idx + i] = 0;
+		float sx = scale_modifier * scales[idx].x;
+		float sy = scale_modifier * scales[idx].y;
+		float sx2 = sx * sx;
+		float sy2 = sy * sy;
+		float cos_r = cos(rotations[idx]);
+		float sin_r = sin(rotations[idx]);
+
+		cov.x = cos_r * cos_r * sx2 + sin_r * sin_r * sy2 + 0.3f;
+		cov.y = cos_r * sin_r * sx2 - cos_r * sin_r * sy2;
+		cov.z = sin_r * sin_r * sx2 + cos_r * cos_r * sy2 + 0.3f;
 	}
+
+	// Conic = inverse of covariance matrix
+	// For 2x2 matrix: conic = [cov.z, -cov.y; -cov.y, cov.x] / det
+	float a = cov.x;
+	float b = cov.y;
+	float c = cov.z;
+	float denom = a * c - b * b;
+	float denom2inv = 1.0f / ((denom * denom) + 0.0000001f);
+
+	// Compute gradients of loss w.r.t. covariance matrix elements
+	// given gradients w.r.t. conic (inverse) matrix
+	float dL_da = 0.0f, dL_db = 0.0f, dL_dc = 0.0f;
+	if (denom2inv != 0)
+	{
+		dL_da = denom2inv * (-c * c * dL_dconic.x + 2 * b * c * dL_dconic.y + (denom - a * c) * dL_dconic.z);
+		dL_dc = denom2inv * (-a * a * dL_dconic.z + 2 * a * b * dL_dconic.y + (denom - a * c) * dL_dconic.x);
+		dL_db = denom2inv * 2 * (b * c * dL_dconic.x - (denom + 2 * b * b) * dL_dconic.y + a * b * dL_dconic.z);
+	}
+
+	dL_dcov2D[3 * idx + 0] = dL_da;
+	dL_dcov2D[3 * idx + 1] = dL_db;
+	dL_dcov2D[3 * idx + 2] = dL_dc;
 }
 
-// Backward pass for the conversion of scale and rotation to a 
-// 3D covariance matrix for each Gaussian. 
-__device__ void computeCov3D(int idx, const glm::vec3 scale, float mod, const glm::vec4 rot, const float* dL_dcov3Ds, glm::vec3* dL_dscales, glm::vec4* dL_drots)
+// Backward pass for the conversion of 2D scale and rotation to a
+// 2D covariance matrix. Much simpler than 3D version.
+// Given dL/dcov, compute dL/dscale and dL/drotation
+__device__ void computeCov2D_backward(int idx,
+	const glm::vec2 scale,
+	float mod,
+	float rotation,
+	const float* dL_dcov2D,
+	glm::vec2* dL_dscales,
+	float* dL_drotations)
 {
-	// Recompute (intermediate) results for the 3D covariance computation.
-	glm::vec4 q = rot;// / glm::length(rot);
-	float r = q.x;
-	float x = q.y;
-	float y = q.z;
-	float z = q.w;
+	// Recompute forward pass values
+	float sx = mod * scale.x;
+	float sy = mod * scale.y;
+	float sx2 = sx * sx;
+	float sy2 = sy * sy;
 
-	glm::mat3 R = glm::mat3(
-		1.f - 2.f * (y * y + z * z), 2.f * (x * y - r * z), 2.f * (x * z + r * y),
-		2.f * (x * y + r * z), 1.f - 2.f * (x * x + z * z), 2.f * (y * z - r * x),
-		2.f * (x * z - r * y), 2.f * (y * z + r * x), 1.f - 2.f * (x * x + y * y)
-	);
+	float cos_r = cos(rotation);
+	float sin_r = sin(rotation);
 
-	glm::mat3 S = glm::mat3(1.0f);
+	// Extract gradients w.r.t. 2D covariance matrix elements
+	// dL_dcov2D is stored as [cov_xx, cov_xy, cov_yy] (upper triangular)
+	float dL_dcov_xx = dL_dcov2D[0];
+	float dL_dcov_xy = dL_dcov2D[1];
+	float dL_dcov_yy = dL_dcov2D[2];
 
-	glm::vec3 s = mod * scale;
-	S[0][0] = s.x;
-	S[1][1] = s.y;
-	S[2][2] = s.z;
+	// Gradients w.r.t. scale
+	// d(cov_xx)/d(sx) = 2 * sx * cos_r^2
+	// d(cov_yy)/d(sx) = 2 * sx * sin_r^2
+	// d(cov_xy)/d(sx) = 2 * sx * cos_r * sin_r
+	float dL_dsx = 2.0f * sx * (cos_r * cos_r * dL_dcov_xx +
+	                             cos_r * sin_r * dL_dcov_xy +
+	                             sin_r * sin_r * dL_dcov_yy);
 
-	glm::mat3 M = S * R;
+	// d(cov_xx)/d(sy) = 2 * sy * sin_r^2
+	// d(cov_yy)/d(sy) = 2 * sy * cos_r^2
+	// d(cov_xy)/d(sy) = -2 * sy * cos_r * sin_r
+	float dL_dsy = 2.0f * sy * (sin_r * sin_r * dL_dcov_xx -
+	                             cos_r * sin_r * dL_dcov_xy +
+	                             cos_r * cos_r * dL_dcov_yy);
 
-	const float* dL_dcov3D = dL_dcov3Ds + 6 * idx;
+	// Apply chain rule for scale modifier
+	dL_dscales[idx].x = mod * dL_dsx;
+	dL_dscales[idx].y = mod * dL_dsy;
 
-	glm::vec3 dunc(dL_dcov3D[0], dL_dcov3D[3], dL_dcov3D[5]);
-	glm::vec3 ounc = 0.5f * glm::vec3(dL_dcov3D[1], dL_dcov3D[2], dL_dcov3D[4]);
+	// Gradients w.r.t. rotation angle
+	// d(cov_xx)/d(rotation) = -2*cos_r*sin_r*sx^2 + 2*cos_r*sin_r*sy^2
+	// d(cov_yy)/d(rotation) = 2*cos_r*sin_r*sx^2 - 2*cos_r*sin_r*sy^2
+	// d(cov_xy)/d(rotation) = (cos_r^2 - sin_r^2)*sx^2 - (cos_r^2 - sin_r^2)*sy^2
+	float cos2_sin2 = cos_r * cos_r - sin_r * sin_r;
+	float cos_sin = cos_r * sin_r;
 
-	// Convert per-element covariance loss gradients to matrix form
-	glm::mat3 dL_dSigma = glm::mat3(
-		dL_dcov3D[0], 0.5f * dL_dcov3D[1], 0.5f * dL_dcov3D[2],
-		0.5f * dL_dcov3D[1], dL_dcov3D[3], 0.5f * dL_dcov3D[4],
-		0.5f * dL_dcov3D[2], 0.5f * dL_dcov3D[4], dL_dcov3D[5]
-	);
-
-	// Compute loss gradient w.r.t. matrix M
-	// dSigma_dM = 2 * M
-	glm::mat3 dL_dM = 2.0f * M * dL_dSigma;
-
-	glm::mat3 Rt = glm::transpose(R);
-	glm::mat3 dL_dMt = glm::transpose(dL_dM);
-
-	// Gradients of loss w.r.t. scale
-	glm::vec3* dL_dscale = dL_dscales + idx;
-	dL_dscale->x = glm::dot(Rt[0], dL_dMt[0]);
-	dL_dscale->y = glm::dot(Rt[1], dL_dMt[1]);
-	dL_dscale->z = glm::dot(Rt[2], dL_dMt[2]);
-
-	dL_dMt[0] *= s.x;
-	dL_dMt[1] *= s.y;
-	dL_dMt[2] *= s.z;
-
-	// Gradients of loss w.r.t. normalized quaternion
-	glm::vec4 dL_dq;
-	dL_dq.x = 2 * z * (dL_dMt[0][1] - dL_dMt[1][0]) + 2 * y * (dL_dMt[2][0] - dL_dMt[0][2]) + 2 * x * (dL_dMt[1][2] - dL_dMt[2][1]);
-	dL_dq.y = 2 * y * (dL_dMt[1][0] + dL_dMt[0][1]) + 2 * z * (dL_dMt[2][0] + dL_dMt[0][2]) + 2 * r * (dL_dMt[1][2] - dL_dMt[2][1]) - 4 * x * (dL_dMt[2][2] + dL_dMt[1][1]);
-	dL_dq.z = 2 * x * (dL_dMt[1][0] + dL_dMt[0][1]) + 2 * r * (dL_dMt[2][0] - dL_dMt[0][2]) + 2 * z * (dL_dMt[1][2] + dL_dMt[2][1]) - 4 * y * (dL_dMt[2][2] + dL_dMt[0][0]);
-	dL_dq.w = 2 * r * (dL_dMt[0][1] - dL_dMt[1][0]) + 2 * x * (dL_dMt[2][0] + dL_dMt[0][2]) + 2 * y * (dL_dMt[1][2] + dL_dMt[2][1]) - 4 * z * (dL_dMt[1][1] + dL_dMt[0][0]);
-
-	// Gradients of loss w.r.t. unnormalized quaternion
-	float4* dL_drot = (float4*)(dL_drots + idx);
-	*dL_drot = float4{ dL_dq.x, dL_dq.y, dL_dq.z, dL_dq.w };//dnormvdv(float4{ rot.x, rot.y, rot.z, rot.w }, float4{ dL_dq.x, dL_dq.y, dL_dq.z, dL_dq.w });
+	dL_drotations[idx] = 2.0f * cos_sin * (sy2 - sx2) * dL_dcov_xx +
+	                      cos2_sin2 * (sx2 - sy2) * dL_dcov_xy +
+	                      2.0f * cos_sin * (sx2 - sy2) * dL_dcov_yy;
 }
 
-// Backward pass of the preprocessing steps, except
-// for the covariance computation and inversion
-// (those are handled by a previous kernel call)
+// Backward pass of the preprocessing steps for 2D Gaussians
+// Simpler than 3D version - no view matrix projection needed
 template<int C>
 __global__ void preprocessCUDA(
 	int P,
 	const int* radii,
-	const glm::vec3* scales,
-	const glm::vec4* rotations,
+	const glm::vec2* scales,
+	const float* rotations,
 	const float scale_modifier,
-	const float* proj,
 	const float3* dL_dmean2D,
-	glm::vec3* dL_dmeans,
-	float* dL_dcov3D,
-	glm::vec3* dL_dscale,
-	glm::vec4* dL_drot)
+	float* dL_dmeans2D,
+	float* dL_dcov2D,
+	glm::vec2* dL_dscale,
+	float* dL_drot)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P || !(radii[idx] > 0))
 		return;
 
-	// Compute loss gradient w.r.t. 3D means due to gradients of 2D means
-	// from rendering procedure
-	glm::vec3 dL_dmean;
-	dL_dmean.x = proj[0] * dL_dmean2D[idx].x + proj[1] * dL_dmean2D[idx].y;
-	dL_dmean.y = proj[4] * dL_dmean2D[idx].x + proj[5] * dL_dmean2D[idx].y;
-	dL_dmean.z = proj[8] * dL_dmean2D[idx].x + proj[9] * dL_dmean2D[idx].y;
+	// For 2D Gaussians, mean gradients are direct (no projection)
+	// Just copy the gradients
+	dL_dmeans2D[2 * idx + 0] += dL_dmean2D[idx].x;
+	dL_dmeans2D[2 * idx + 1] += dL_dmean2D[idx].y;
 
-	// That's the second part of the mean gradient. Previous computation
-	// of cov2D and following SH conversion also affects it.
-	dL_dmeans[idx] += dL_dmean;
-
-	// Compute gradient updates due to computing covariance from scale/rotation
+	// Compute gradient updates for scale and rotation from covariance gradients
 	if (scales)
-		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot);
+		computeCov2D_backward(idx, scales[idx], scale_modifier, rotations[idx],
+		                      dL_dcov2D + 3 * idx, dL_dscale, dL_drot);
 }
 
 // Backward version of the rendering procedure.
@@ -316,43 +287,40 @@ renderCUDA(
 void BACKWARD::preprocess(
 	int P,
 	const int* radii,
-	const glm::vec3* scales,
-	const glm::vec4* rotations,
+	const glm::vec2* scales,
+	const float* rotations,
 	const float scale_modifier,
-	const float* cov3Ds,
-	const float* viewmatrix,
+	const float* cov2D_precomp,
 	const float3* dL_dmean2D,
 	const float* dL_dconic,
-	glm::vec3* dL_dmean3D,
-	float* dL_dcov3D,
-	glm::vec3* dL_dscale,
-	glm::vec4* dL_drot)
+	float* dL_dmean2D_out,
+	float* dL_dcov2D,
+	glm::vec2* dL_dscale,
+	float* dL_drot)
 {
-	// Propagate gradients for the path of 2D conic matrix computation. 
-	// Somewhat long, thus it is its own kernel rather than being part of 
-	// "preprocess". When done, loss gradient w.r.t. 3D means has been
-	// modified and gradient w.r.t. 3D covariance matrix has been computed.	
-	computeCov2DCUDA << <(P + 255) / 256, 256 >> > (
+	// Propagate gradients for the path of 2D conic matrix computation.
+	// Convert gradients from conic (inverse) to covariance.
+	computeConicToCov2DCUDA << <(P + 255) / 256, 256 >> > (
 		P,
 		radii,
-		cov3Ds,
-		viewmatrix,
+		scales,
+		rotations,
+		scale_modifier,
+		cov2D_precomp,
 		dL_dconic,
-		dL_dcov3D);
+		dL_dcov2D);
 
-	// Propagate gradients for remaining steps: finish 3D mean gradients,
-	// propagate color gradients to SH (if desireD), propagate 3D covariance
-	// matrix gradients to scale and rotation.
+	// Propagate gradients for remaining steps: finish 2D mean gradients,
+	// propagate 2D covariance matrix gradients to scale and rotation.
 	preprocessCUDA<NUM_CHANNELS> << < (P + 255) / 256, 256 >> > (
 		P,
 		radii,
-		(glm::vec3*)scales,
-		(glm::vec4*)rotations,
+		scales,
+		rotations,
 		scale_modifier,
-		viewmatrix,
-		(float3*)dL_dmean2D,
-		(glm::vec3*)dL_dmean3D,
-		dL_dcov3D,
+		dL_dmean2D,
+		dL_dmean2D_out,
+		dL_dcov2D,
 		dL_dscale,
 		dL_drot);
 }
